@@ -1,0 +1,14 @@
+# NEVER commit real secrets
+secrets.yaml
+
+# ESPHome build artifacts
+.esphome/
+build/
+*.bin
+*.elf
+
+# Editor / OS noise
+.DS_Store
+*.swp
+.vscode/
+.idea/

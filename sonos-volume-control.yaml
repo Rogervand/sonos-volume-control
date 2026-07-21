@@ -1,0 +1,464 @@
+# =============================================================
+#  M5Stack Core (ESP32 Basic Kit V2.7) — Sonos Volume Remote
+#  Btn A (left, GPIO39)   = volume down   (hold = repeat)
+#  Btn B (middle, GPIO38) = mute / unmute
+#  Btn C (right, GPIO37)  = volume up     (hold = repeat)
+# =============================================================
+
+substitutions:
+  devicename: sonos-volume-control
+  friendly_name: "Lounge Sonos Control"
+  sonos_entity: media_player.living_room_player_turntable_sonos
+  volume_step: "0.02"          # 2% per press / per repeat tick
+  screen_timeout: "300s"       # backlight off after this much inactivity
+
+esphome:
+  name: ${devicename}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: 600
+    then:
+      - output.turn_off: speaker_out    # keep the onboard amp from hissing
+      - script.execute: wake_screen     # start the blanking countdown
+
+esp32:
+  board: m5stack-core-esp32
+  variant: esp32
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+    version: recommended
+    advanced:
+      # This unit is chip rev >= 3.0 — drops workaround code for older silicon.
+      # NOTE: binary will refuse to boot on an older ESP32. Remove if you ever
+      # reuse this config on a different/older board.
+      minimum_chip_revision: "3.1"
+      # Bootloader reported SRAM1-as-IRAM support: frees ~40KB.
+      sram1_as_iram: true
+    # sdkconfig_options:
+    #   CONFIG_ESP32_DEFAULT_CPU_FREQ_240: "y"
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret sonos_volume_control__encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Sonos-Volume-Co Fallback Hotspot"
+    password: !secret ota_password
+
+captive_portal:
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# ---------------------------------------------------------------
+#  Outputs: LCD backlight + onboard speaker pin
+# ---------------------------------------------------------------
+output:
+  - platform: ledc
+    pin: GPIO32
+    id: backlight_out
+  - platform: gpio
+    pin: GPIO25
+    id: speaker_out
+
+light:
+  - platform: monochromatic
+    output: backlight_out
+    name: "Backlight"
+    id: backlight
+    restore_mode: ALWAYS_ON
+    default_transition_length: 250ms
+
+# ---------------------------------------------------------------
+#  Display bus
+# ---------------------------------------------------------------
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+# Extended glyph set so accented characters in track names render properly.
+# (Specifying `glyphs` replaces the default list, so full ASCII is included.)
+.glyphs: &glyphs ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~°àáâäãåèéêëìíîïòóôöõùúûüñçßÀÁÂÄÃÅÈÉÊËÌÍÎÏÒÓÔÖÕÙÚÛÜÑÇ‘’“”–—…'
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_vol
+    size: 36
+    glyphs: "0123456789%"
+  - file: "gfonts://Roboto"
+    id: font_np              # now-playing line
+    size: 24
+    glyphs: *glyphs
+  - file: "gfonts://Roboto"
+    id: font_med
+    size: 20
+    glyphs: *glyphs
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 14
+    glyphs: *glyphs
+
+color:
+  - id: c_white
+    hex: FFFFFF
+  - id: c_grey
+    hex: 555555
+  - id: c_green
+    hex: 27C93F
+  - id: c_red
+    hex: FF3B30
+  - id: c_blue
+    hex: 2B5FCC
+
+# ---------------------------------------------------------------
+#  Screen-blanking state
+# ---------------------------------------------------------------
+globals:
+  # Is the backlight currently on? (Backlight starts on at boot.)
+  - id: screen_awake
+    type: bool
+    restore_value: no
+    initial_value: "true"
+  # Was the screen already awake at the moment a button went down?
+  # Used so a "wake-up" press doesn't also change the volume.
+  - id: press_was_awake
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+# ---------------------------------------------------------------
+#  State pulled back from Home Assistant
+# ---------------------------------------------------------------
+sensor:
+  - platform: homeassistant
+    id: sonos_volume
+    entity_id: ${sonos_entity}
+    attribute: volume_level
+    on_value:
+      then:
+        - component.update: m5_display
+        - script.execute: wake_screen     # wake on Sonos app / HA changes too
+
+text_sensor:
+  - platform: homeassistant
+    id: sonos_state
+    entity_id: ${sonos_entity}
+    on_value:
+      then:
+        - component.update: m5_display
+
+  # --- Now playing ---
+  - platform: homeassistant
+    id: media_title
+    entity_id: ${sonos_entity}
+    attribute: media_title
+    on_value:
+      then:
+        - component.update: m5_display
+
+  - platform: homeassistant
+    id: media_artist
+    entity_id: ${sonos_entity}
+    attribute: media_artist
+    on_value:
+      then:
+        - component.update: m5_display
+
+  # Radio / streaming sources populate this instead of title+artist
+  - platform: homeassistant
+    id: media_channel
+    entity_id: ${sonos_entity}
+    attribute: media_channel
+    on_value:
+      then:
+        - component.update: m5_display
+
+# ---------------------------------------------------------------
+#  Buttons  (all three are active-LOW, no internal pullup needed
+#            on GPIO37/38/39 — they are input-only pins)
+# ---------------------------------------------------------------
+binary_sensor:
+  - platform: homeassistant
+    id: sonos_muted
+    entity_id: ${sonos_entity}
+    attribute: is_volume_muted
+    on_state:
+      then:
+        - component.update: m5_display
+        - script.execute: wake_screen     # wake on Sonos app / HA changes too
+
+  - platform: gpio
+    id: btn_a
+    name: "Button A (Vol Down)"
+    pin:
+      number: GPIO39
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      then:
+        - lambda: 'id(press_was_awake) = id(screen_awake);'
+        - script.execute: wake_screen
+        - if:
+            condition:
+              lambda: 'return id(press_was_awake);'
+            then:
+              - script.execute: vol_down
+    on_click:
+      min_length: 500ms
+      max_length: 60s
+      then:
+        - while:
+            condition:
+              and:
+                - binary_sensor.is_on: btn_a
+                - lambda: 'return id(press_was_awake);'
+            then:
+              - script.execute: vol_down
+              - script.execute: wake_screen
+              - delay: 250ms
+
+  - platform: gpio
+    id: btn_b
+    name: "Button B (Mute)"
+    pin:
+      number: GPIO38
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      then:
+        - lambda: 'id(press_was_awake) = id(screen_awake);'
+        - script.execute: wake_screen
+        - if:
+            condition:
+              lambda: 'return id(press_was_awake);'
+            then:
+              - script.execute: toggle_mute
+
+  - platform: gpio
+    id: btn_c
+    name: "Button C (Vol Up)"
+    pin:
+      number: GPIO37
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      then:
+        - lambda: 'id(press_was_awake) = id(screen_awake);'
+        - script.execute: wake_screen
+        - if:
+            condition:
+              lambda: 'return id(press_was_awake);'
+            then:
+              - script.execute: vol_up
+    on_click:
+      min_length: 500ms
+      max_length: 60s
+      then:
+        - while:
+            condition:
+              and:
+                - binary_sensor.is_on: btn_c
+                - lambda: 'return id(press_was_awake);'
+            then:
+              - script.execute: vol_up
+              - script.execute: wake_screen
+              - delay: 250ms
+
+# ---------------------------------------------------------------
+#  Actions sent to Home Assistant
+# ---------------------------------------------------------------
+script:
+  # Turn the backlight on and (re)start the inactivity countdown.
+  # mode: restart means every call resets the 30s timer.
+  - id: wake_screen
+    mode: restart
+    then:
+      - lambda: 'id(screen_awake) = true;'
+      - light.turn_on:
+          id: backlight
+          brightness: 100%
+          transition_length: 100ms
+      - delay: ${screen_timeout}
+      - light.turn_off:
+          id: backlight
+          transition_length: 500ms
+      - lambda: 'id(screen_awake) = false;'
+
+  - id: vol_down
+    mode: restart
+    then:
+      - homeassistant.action:
+          action: media_player.volume_set
+          data:
+            entity_id: ${sonos_entity}
+          variables:
+            newvol: |-
+              float v = id(sonos_volume).state;
+              if (std::isnan(v)) v = 0.0;
+              v -= ${volume_step};
+              if (v < 0.0) v = 0.0;
+              return v;
+          data_template:
+            volume_level: "{{ newvol }}"
+
+  - id: vol_up
+    mode: restart
+    then:
+      - homeassistant.action:
+          action: media_player.volume_set
+          data:
+            entity_id: ${sonos_entity}
+          variables:
+            newvol: |-
+              float v = id(sonos_volume).state;
+              if (std::isnan(v)) v = 0.0;
+              v += ${volume_step};
+              if (v > 1.0) v = 1.0;
+              return v;
+          data_template:
+            volume_level: "{{ newvol }}"
+
+  - id: toggle_mute
+    mode: restart
+    then:
+      - homeassistant.action:
+          action: media_player.volume_mute
+          data:
+            entity_id: ${sonos_entity}
+          variables:
+            newmute: |-
+              return !id(sonos_muted).state;
+          data_template:
+            is_volume_muted: "{{ newmute }}"
+
+# ---------------------------------------------------------------
+#  Display  (320 x 240)
+# ---------------------------------------------------------------
+display:
+  - platform: mipi_spi
+    model: M5CORE
+    id: m5_display
+    # The M5CORE board preset sets pins, dimensions (320x240) and color
+    # inversion automatically. Uncomment to override if anything looks wrong:
+    # cs_pin: GPIO14
+    # dc_pin: GPIO27
+    # reset_pin: GPIO33
+    #
+    # This panel needs inversion; without it everything renders as a
+    # photo negative (black text on white, magenta bar, yellow buttons).
+    invert_colors: true
+    #
+    # DIAGNOSTIC: uncomment the next line (and comment out the lambda at the
+    # bottom) to draw the built-in test card. If the test card looks correct,
+    # the driver/pins are fine and the problem is in the drawing logic.
+    # show_test_card: true
+    update_interval: 1s
+    lambda: |-
+      it.fill(Color::BLACK);
+
+      // If we have no data from Home Assistant yet, say so instead of
+      // drawing a misleading "0%".
+      if (!id(sonos_volume).has_state()) {
+        it.printf(160, 110, id(font_med), c_white, TextAlign::CENTER,
+                  "Waiting for Home Assistant...");
+        return;
+      }
+
+      bool  muted = id(sonos_muted).state;
+      float vol   = id(sonos_volume).state;
+      if (std::isnan(vol)) vol = 0.0;
+      int   pct   = (int) roundf(vol * 100.0);
+
+      // ---- Header: device name ----
+      it.printf(160, 4, id(font_small), c_grey, TextAlign::TOP_CENTER,
+                "${friendly_name}");
+
+      // ---- Now playing: title on line 1, artist on line 2.
+      //      Radio/stream sources fall back to the channel name. ----
+      std::string title   = id(media_title).state;
+      std::string artist  = id(media_artist).state;
+      std::string channel = id(media_channel).state;
+
+      std::string line1, line2;
+      if (!title.empty())        { line1 = title;   line2 = artist; }
+      else if (!channel.empty()) { line1 = channel; line2 = artist; }
+      else                       { line1 = artist; }
+
+      // Shorten a string with an ellipsis until it fits the screen width.
+      auto fit = [&](std::string s, esphome::font::Font *f) -> std::string {
+        const int max_w = 306;
+        int x1, y1, w, h;
+        it.get_text_bounds(0, 0, s.c_str(), f, TextAlign::TOP_LEFT,
+                           &x1, &y1, &w, &h);
+        if (w <= max_w) return s;
+        while (s.length() > 1 && w > max_w) {
+          s.erase(s.length() - 1);
+          std::string probe = s + "…";
+          it.get_text_bounds(0, 0, probe.c_str(), f, TextAlign::TOP_LEFT,
+                             &x1, &y1, &w, &h);
+        }
+        return s + "…";
+      };
+
+      // Centred in the gap between the header and the volume bar.
+      if (!line1.empty())
+        it.printf(160, 66, id(font_np), c_white, TextAlign::CENTER,
+                  "%s", fit(line1, id(font_np)).c_str());
+      if (!line2.empty())
+        it.printf(160, 96, id(font_med), c_grey, TextAlign::CENTER,
+                  "%s", fit(line2, id(font_med)).c_str());
+
+      // ---- Volume: number left, bar centre, transport icon right ----
+      const int bx = 102, by = 140, bw = 172, bh = 33;
+      const int cy = by + bh / 2;
+
+      it.printf(90, cy, id(font_vol), muted ? c_grey : c_white,
+                TextAlign::CENTER_RIGHT, "%d%%", pct);
+
+      it.rectangle(bx, by, bw, bh, c_grey);
+      int fill = (int)((bw - 4) * vol);
+      if (fill > 0)
+        it.filled_rectangle(bx + 2, by + 2, fill, bh - 4, muted ? c_grey : c_green);
+      if (muted)
+        it.printf(bx + bw / 2, cy, id(font_med), c_red,
+                  TextAlign::CENTER, "MUTED");
+
+      // ---- Transport state icon (drawn, not a font glyph) ----
+      const int ix = 293;                 // icon centre x
+      std::string st = id(sonos_state).state;
+      if (st == "playing") {
+        // Right-pointing triangle
+        it.filled_triangle(ix - 9, cy - 12, ix - 9, cy + 12, ix + 11, cy, c_white);
+      } else if (st == "paused") {
+        // Two vertical bars
+        it.filled_rectangle(ix - 10, cy - 12, 7, 24, c_white);
+        it.filled_rectangle(ix + 3,  cy - 12, 7, 24, c_white);
+      } else {
+        // idle / off / stopped / unknown -> square
+        it.filled_rectangle(ix - 10, cy - 10, 20, 20, c_grey);
+      }
+
+      // ---- Labels above the three physical buttons ----
+      const int ly = 200;
+      it.filled_rectangle(14,  ly, 88, 32, c_blue);
+      it.filled_rectangle(116, ly, 88, 32, muted ? c_red : c_blue);
+      it.filled_rectangle(218, ly, 88, 32, c_blue);
+      it.printf(58,  ly + 16, id(font_med), c_white, TextAlign::CENTER, "VOL -");
+      it.printf(160, ly + 16, id(font_med), c_white, TextAlign::CENTER,
+                muted ? "UNMUTE" : "MUTE");
+      it.printf(262, ly + 16, id(font_med), c_white, TextAlign::CENTER, "VOL +");
